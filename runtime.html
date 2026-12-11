@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Character Atelier</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:#191e23;color:#f0f1ef}main{display:grid;grid-template-columns:minmax(0,1fr) min(340px,40vw);height:100vh}canvas{width:100%;height:100%;touch-action:none;background:#28313a}aside{overflow:auto;padding:20px;background:#20262c}h1{font-size:22px;margin:0 0 18px}button,.open{display:inline-block;color:white;background:#38655e;border:0;border-radius:5px;padding:9px;cursor:pointer;margin:3px}input,select{accent-color:#83c6ac}select{max-width:45%}details{padding:12px 0;border-bottom:1px solid #475058}summary{cursor:pointer;font-weight:600}.row{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:9px 0}.row input{width:47%}p{color:#c8cfcd;line-height:1.4}#message:empty{display:none}
+</style>
+<main><canvas id="screen"></canvas><aside><h1>Character Atelier</h1>
+<label class="open">Открыть папку персонажа<input hidden type="file" webkitdirectory multiple id="folder"></label>
+<button id="save" disabled>Сохранить рецепт</button><label class="open">Загрузить рецепт<input hidden type="file" accept=".json" id="restore"></label>
+<p id="message" role="status">Выберите папку с экспортированной игровой библиотекой. Поворот мышью, масштаб колесом.</p>
+<div id="controls"></div></aside></main>
+<script>
+"use strict";
+const el=id=>document.getElementById(id), canvas=el("screen"), gl=canvas.getContext("webgl2",{antialias:true});
+let model, catalog, recipe, draws=[], yaw=.14, pitch=.025, zoom=1.06, target=.91, drag;
+const names={short:"Короткие",long:"Длинные",none:"Нет",external_m:"Мужской",external_f:"Женский",on:"Вкл",off:"Выкл",
+pelvis:"Репродуктивные органы, мочевой пузырь и прямая кишка",hair:"Причёска",anatomy:"Анатомический модуль",interior:"Внутренние органы таза",shirt:"Верх",underwear:"Бельё",trousers:"Брюки",shoes:"Обувь",beard:"Щетина",bodyhair:"Волосы на теле"};
+function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}
+const program=gl&&gl.createProgram();
+if(gl){
+ gl.attachShader(program,shader(gl.VERTEX_SHADER,`#version 300 es
+ layout(location=0) in vec3 p;layout(location=1) in vec3 n;layout(location=2) in vec2 uv;uniform vec4 cam;uniform float aspect;uniform float target;
+ out vec3 norm;out vec3 pos;out vec2 texUV;
+ void main(){float a=cam.x,b=cam.y;mat3 ry=mat3(cos(a),0.,-sin(a),0.,1.,0.,sin(a),0.,cos(a));
+ mat3 rx=mat3(1.,0.,0.,0.,cos(b),sin(b),0.,-sin(b),cos(b));vec3 q=rx*ry*(p-vec3(0.,target,0.));
+ gl_Position=vec4(q.x*cam.z/aspect,q.y*cam.z,-q.z*.4,1.);norm=rx*ry*n;pos=p;texUV=uv;}`));
+ gl.attachShader(program,shader(gl.FRAGMENT_SHADER,`#version 300 es
+ precision highp float;in vec3 norm;in vec3 pos;in vec2 texUV;uniform sampler2D albedo;uniform bool textured;uniform vec3 tint;uniform float gloss;uniform float flecks;out vec4 outColor;
+ void main(){vec3 n=normalize(norm);if(!gl_FrontFacing)n=-n;float light=.46+.64*max(dot(n,normalize(vec3(-.5,.65,1.))),0.);
+ float dotnoise=fract(sin(dot(floor(pos*510.),vec3(12.9898,78.233,37.719)))*43758.5453);
+ vec4 map=textured?texture(albedo,texUV):vec4(1.);if(map.a<.40)discard;
+ float f=1.-step(.95,dotnoise)*flecks*.24;vec3 c=tint*pow(map.rgb,vec3(2.2))*light*f+vec3(gloss*.035*pow(max(n.z,0.),18.));outColor=vec4(pow(c,vec3(.4545)),1.);}`));
+ gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);gl.enable(gl.DEPTH_TEST);
+}
+const dims={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT4:16}, types={5120:Int8Array,5121:Uint8Array,5122:Int16Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array};
+function decode(buffer){
+ const d=new DataView(buffer);if(d.getUint32(0,true)!==0x46546c67)throw Error("Ожидается GLB 2");
+ const length=d.getUint32(12,true), doc=JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,20,length))), start=28+length;
+ const cache=new Map();
+ function accessor(index){
+  if(cache.has(index))return cache.get(index);
+  const a=doc.accessors[index],T=types[a.componentType],n=dims[a.type],out=new T(a.count*n);
+  function read(view,offset,C,count,size,put){
+   const v=doc.bufferViews[view], stride=v.byteStride||size*C.BYTES_PER_ELEMENT,at=start+(v.byteOffset||0)+(offset||0);
+   for(let i=0;i<count;i++)put(i,new C(buffer,at+i*stride,size));
+  }
+  if(a.bufferView!==undefined)read(a.bufferView,a.byteOffset,T,a.count,n,(i,v)=>out.set(v,i*n));
+  if(a.sparse){const s=a.sparse,which=[];read(s.indices.bufferView,s.indices.byteOffset,types[s.indices.componentType],s.count,1,(i,v)=>which.push(v[0]));
+   read(s.values.bufferView,s.values.byteOffset,T,s.count,n,(i,v)=>out.set(v,which[i]*n));}
+  cache.set(index,out);return out;
+ }
+ return {doc,accessor,buffer,start};
+}
+function buffer(target,data,usage){const b=gl.createBuffer();gl.bindBuffer(target,b);gl.bufferData(target,data,usage);return b}
+async function build(){
+ for(const t of new Set(draws.map(d=>d.texture).filter(Boolean)))gl.deleteTexture(t);
+ for(const d of draws)for(const b of [d.gpu,d.norm,d.index,d.uv])gl.deleteBuffer(b);
+ draws=[];const {doc,accessor}=model;
+ const textures=await Promise.all((doc.images||[]).map(async image=>{
+  const v=doc.bufferViews[image.bufferView],bytes=new Uint8Array(model.buffer,model.start+(v.byteOffset||0),v.byteLength);
+  const bitmap=await createImageBitmap(new Blob([bytes],{type:image.mimeType}),{premultiplyAlpha:"none",colorSpaceConversion:"none"});
+  const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap);
+  gl.generateMipmap(gl.TEXTURE_2D);bitmap.close();return t;
+ }));
+ for(const node of doc.nodes.filter(n=>n.mesh!==undefined)){
+  const mesh=doc.meshes[node.mesh],role=node.extras?.cc_role||mesh.name,keys=mesh.extras?.targetNames||[];
+  for(const p of mesh.primitives){
+   const base=accessor(p.attributes.POSITION),idx=Uint32Array.from(accessor(p.indices)),mat=doc.materials?.[p.material]||{};
+   const changes=(p.targets||[]).map((v,i)=>[keys[i],v.POSITION===undefined?null:accessor(v.POSITION)]).filter(pair=>pair[1]);
+   const tex=mat.pbrMetallicRoughness?.baseColorTexture?.index;
+   draws.push({role,base,changes,baseColor:mat.pbrMetallicRoughness?.baseColorFactor?.slice(0,3)||[1,1,1],native:mat.extras?.cc_native,
+    texture:tex===undefined?null:textures[doc.textures[tex].source],uv:buffer(gl.ARRAY_BUFFER,p.attributes.TEXCOORD_0===undefined?new Float32Array(base.length/3*2):accessor(p.attributes.TEXCOORD_0),gl.STATIC_DRAW),
+    mat:mat.extras?.cc_mat||"",gpu:buffer(gl.ARRAY_BUFFER,base,gl.DYNAMIC_DRAW),norm:buffer(gl.ARRAY_BUFFER,accessor(p.attributes.NORMAL),gl.STATIC_DRAW),
+    index:buffer(gl.ELEMENT_ARRAY_BUFFER,idx,gl.STATIC_DRAW),count:idx.length});
+  }
+ }
+}
+function visible(role){const a=recipe.assets;if(role.startsWith("organs_")||role.startsWith("viscera_"))return (a.interior==="pelvis"||(a.interior==="on"&&role.startsWith("organs_")))&&a.anatomy==="external_"+role.at(-1);if(role.startsWith("external_"))return a.anatomy===role&&a.trousers==="off"&&a.underwear==="off";
+ if(role.startsWith("hair_"))return role==="hair_"+a.hair;if(role==="scalp")return a.hair!=="none";
+ if(role==="brows"||role==="lashes")return a.hair!=="none";
+ return a[role]!=="off" && recipe.custom?.[role]?.visible!==false;}
+function update(){const weights={...recipe.params};
+ for(const [key,rule] of Object.entries(catalog.correctives||{})){
+  const t=Math.max(0,Math.min(1,(weights[rule.source]-rule.start)/(rule.end-rule.start)));
+  weights[key]=t*t*(3-2*t)*(rule.multiply?weights[rule.multiply]:1);
+ }
+ for(const d of draws){if(!visible(d.role))continue;const co=new Float32Array(d.base);
+ for(const [key,delta] of d.changes){let w=weights[key]??recipe.custom?.[key]?.value??0;
+ if(key.startsWith("anatomy_f"))w=recipe.assets.anatomy==="external_f"?(key==="anatomy_f"?1:recipe.params[key.slice(10)]):0;
+ if(w)for(let i=0;i<co.length;i++)co[i]+=w*delta[i];}
+ gl.bindBuffer(gl.ARRAY_BUFFER,d.gpu);gl.bufferSubData(gl.ARRAY_BUFFER,0,co);}render();}
+function tint(d){const p=recipe.params;
+ if(d.native){
+  if(d.native==="body")return [.88,1.10,1.22].map((n,i)=>p.tone>=0?Math.exp(-n*p.tone):1-[.24,.52,.59][i]*p.tone);
+  if(d.mat==="hair")return [.039,.019,.012].map((v,i)=>Math.min(4,1+p.hair_tone*.8+Math.max(0,p.hair_tone)**2*[.35,.20,.065][i]/v));
+  if(d.mat==="iris")return [.145,.089,.046].map((v,i)=>Math.min(4,1-Math.abs(p.iris)+(p.iris>=0?[.06,.25,.36]:[.23,.085,.022])[i]*Math.abs(p.iris)/v));
+  return [1,1,1];
+ }
+ if(["skin","lip"].includes(d.mat)){const base=d.mat==="skin"?[.62,.33,.22]:[.40,.13,.105];return base.map((v,i)=>Math.min(1,v*(p.tone>=0?Math.exp(-[.88,1.10,1.22][i]*p.tone):1-[.24,.52,.59][i]*p.tone)));}
+ if(d.mat==="hair")return [.039,.019,.012].map((v,i)=>v*(1+p.hair_tone*.8)+Math.max(0,p.hair_tone)**2*[.35,.20,.065][i]);
+ if(d.mat==="iris")return [.10,.19,.135].map((v,i)=>v*(1-Math.abs(p.iris))+(p.iris>=0?[.06,.25,.36]:[.23,.085,.022])[i]*Math.abs(p.iris));
+ return d.baseColor;}
+function render(){
+ if(!gl)return;const scale=Math.min(devicePixelRatio,2);canvas.width=Math.max(1,Math.round(canvas.clientWidth*scale));canvas.height=Math.max(1,Math.round(canvas.clientHeight*scale));
+ gl.viewport(0,0,canvas.width,canvas.height);gl.clearColor(.105,.135,.16,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ const u=k=>gl.getUniformLocation(program,k);gl.uniform4f(u("cam"),yaw,pitch,zoom,0);gl.uniform1f(u("target"),target);gl.uniform1f(u("aspect"),canvas.width/canvas.height);
+ for(const d of draws){if(!visible(d.role))continue;gl.uniform3fv(u("tint"),tint(d));gl.uniform1f(u("gloss"),d.mat==="skin"?.5-recipe.params.roughness*.25:.18);
+ gl.uniform1f(u("flecks"),d.mat==="skin"?recipe.params.freckles:0);
+ for(const [i,b] of [[0,d.gpu],[1,d.norm]]){gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,0,0);}
+ gl.bindBuffer(gl.ARRAY_BUFFER,d.uv);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,0,0);
+ gl.uniform1i(u("textured"),!!d.texture);gl.bindTexture(gl.TEXTURE_2D,d.texture);
+ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,d.index);gl.drawElements(gl.TRIANGLES,d.count,gl.UNSIGNED_INT,0);}
+}
+function element(tag,text){const node=document.createElement(tag);node.textContent=text;return node}
+function ui(){
+ const host=el("controls");host.replaceChildren();
+ const focus=element("button","Лицо / полный рост");focus.onclick=()=>{const near=zoom<2;zoom=near?5:1.06;target=near?1.63:.91;render()};host.append(focus);
+ for(const [group,[label,entries]] of Object.entries(catalog.groups)){
+  const panel=element("details","");panel.open=group==="face";panel.append(element("summary",label));
+  for(const [k,name] of entries){if(k==="softness")continue;
+   const row=element("label",name);row.className="row";const input=element("input","");input.type="range";input.min=catalog.unipolar.includes(k)?0:-1;
+   input.max=1;input.step=.01;input.value=recipe.params[k];input.oninput=()=>{recipe.params[k]=Number(input.value);update()};row.append(input);panel.append(row);}
+  host.append(panel);
+ }
+ for(const [k,opts] of Object.entries(catalog.assets)){const row=element("label",names[k]);row.className="row";const select=element("select","");
+ for(const o of opts){const op=element("option",names[o]||o);op.value=o;select.append(op);}select.value=recipe.assets[k];
+ select.onchange=()=>{recipe.assets[k]=select.value;update()};row.append(select);host.append(row);}
+}
+function check(r){
+ if(r.base!==catalog.base||r.version!==catalog.version)throw Error("Несовместимая базовая модель или версия");
+ if(r.params)for(const k of catalog.optionalParams||[])if(!Object.hasOwn(r.params,k))r.params[k]=0;
+ if(r.assets&&catalog.assets.interior&&!Object.hasOwn(r.assets,"interior"))r.assets.interior="off";
+ for(const [,entries] of Object.values(catalog.groups))for(const [k] of entries){const v=r.params?.[k];if(!Number.isFinite(v)||v>1||v<(catalog.unipolar.includes(k)?0:-1))throw Error("Неверный параметр "+k);}
+ for(const [k,opts] of Object.entries(catalog.assets))if(!opts.includes(r.assets?.[k]))throw Error("Неизвестный ассет "+k);
+ for(const k of Object.keys(r.custom||{}))if(!draws.some(d=>d.role===k||d.changes.some(t=>t[0]===k)))throw Error("В библиотеке отсутствует "+k);
+ return r;
+}
+el("folder").onchange=async e=>{try{if(!gl)throw Error("Требуется WebGL 2");const files=Object.fromEntries([...e.target.files].map(f=>[f.name,f]));
+ for(const n of ["library.glb","catalog.json","character.json"])if(!files[n])throw Error("В папке отсутствует "+n);
+ model=decode(await files["library.glb"].arrayBuffer());catalog=JSON.parse(await files["catalog.json"].text());await build();
+ recipe=check(JSON.parse(await files["character.json"].text()));ui();update();el("save").disabled=false;el("message").textContent="";
+ }catch(err){el("message").textContent=err.message;}};
+el("save").onclick=()=>{const a=element("a",""),url=URL.createObjectURL(new Blob([JSON.stringify(recipe,null,2)],{type:"application/json"}));a.href=url;a.download="character.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+el("restore").onchange=async e=>{try{if(!model)throw Error("Сначала откройте папку библиотеки");recipe=check(JSON.parse(await e.target.files[0].text()));ui();update();el("message").textContent="Рецепт загружен";}catch(err){el("message").textContent=err.message;}};
+canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{if(!drag)return;yaw+=(e.clientX-drag[0])*.008;pitch=Math.max(-1,Math.min(1,pitch+(e.clientY-drag[1])*.006));drag=[e.clientX,e.clientY];render()};
+canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+canvas.onwheel=e=>{e.preventDefault();zoom=Math.max(.5,Math.min(9,zoom*Math.exp(-e.deltaY*.001)));render()};new ResizeObserver(render).observe(canvas);
+</script></html>
